@@ -37,6 +37,10 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 ANTHROPIC_VERSION = "2023-06-01"
 USER_AGENT = "claude-code-gateway-audit/1.0"
+# Часть gateway обслуживает только клиентов, которые представляются Claude Code, а
+# остальным отвечает 401. Проверить такой сервис можно лишь его собственным клиентом:
+# иначе аудит увидит не то поведение, с которым столкнется Claude Code.
+CLAUDE_CODE_USER_AGENT = "claude-cli/2.0.30 (external, cli)"
 
 # Порядок серьезности — от худшего к лучшему.
 SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4, "OK": 5}
@@ -367,6 +371,10 @@ class GatewayAuditor:
         self.token = str(cfg["token"]).strip()
         self.timeout = float(cfg.get("timeout", 60))
         self.auth_style = str(cfg.get("auth_header", "auto")).lower()
+        # User-Agent запросов. Если задан явно, аудит его не меняет; иначе при отказе
+        # gateway пробуется User-Agent Claude Code — см. discover().
+        self.user_agent = str(cfg.get("user_agent") or USER_AGENT)
+        self.user_agent_forced = bool(cfg.get("user_agent"))
         self.verbose = verbose
         self.save_raw = save_raw
 
@@ -380,6 +388,9 @@ class GatewayAuditor:
         # Аудит не выполнен: gateway не отвечает или не принял запрос.
         self.not_tested = False
         self.discover_status: Optional[int] = None
+        # По адресу отвечает не Messages API: разбирать ответы нечем, тесты вмешательства
+        # дали бы ложные срабатывания на пустых значениях.
+        self.protocol_mismatch = False
 
         self.findings: List[Finding] = []
         self.transport: Dict[str, Any] = {}
@@ -433,7 +444,7 @@ class GatewayAuditor:
             "content-type": "application/json",
             "accept": "application/json",
             "anthropic-version": ANTHROPIC_VERSION,
-            "user-agent": USER_AGENT,
+            "user-agent": self.user_agent,
         }
         if style in ("x-api-key", "both", "auto"):
             h["x-api-key"] = token
@@ -746,7 +757,105 @@ class GatewayAuditor:
                 parts.append(f"{key}={value}")
         return ", ".join(parts)
 
+    # -- распознавание ответов Messages API ---------------------------------
+
+    @staticmethod
+    def _is_messages_reply(res: HttpResult) -> bool:
+        """Ответ действительно является сообщением Messages API.
+
+        Без этой проверки за рабочий endpoint сходит любой код 200: веб-интерфейс
+        gateway отдает свой index.html на каждый неизвестный путь, и аудит уходит
+        проверять HTML-страницу вместо API.
+        """
+        data = res.json_obj()
+        if not isinstance(data, dict):
+            return False
+        if data.get("type") == "message":
+            return True
+        return isinstance(data.get("content"), list) and "role" in data
+
+    @staticmethod
+    def _is_api_json(res: HttpResult) -> bool:
+        """Тело — JSON-объект: путь ведет к API, даже если сам запрос отклонен."""
+        return isinstance(res.json_obj(), dict)
+
+    @staticmethod
+    def _body_shape(res: HttpResult) -> str:
+        """Короткое описание тела для диагностики: тип содержимого и его начало."""
+        ctype = (res.header("content-type") or "без content-type").split(";")[0].strip()
+        head = " ".join(res.text().split())[:100]
+        return f"{ctype}, тело: {head!r}"
+
     # -- этап 1: доступность и способ аутентификации ------------------------
+
+    def _probe_paths(
+        self, candidates: List[str], styles: List[str], probe: Dict[str, Any]
+    ) -> Tuple[Optional[Tuple[str, str, HttpResult, str]], List[Tuple[str, str, HttpResult]]]:
+        """Перебирает пути и способы передачи токена текущим User-Agent.
+
+        Возвращает (найденное, список попыток). Найденное — (путь, способ, ответ, вид),
+        где вид "message" — полноценный ответ Messages API, "status" — содержательная
+        ошибка API, по которой путь все равно опознан.
+        """
+        attempts: List[Tuple[str, str, HttpResult]] = []
+        for path in candidates:
+            for style in styles:
+                res = self.http(path, probe, style=style, timeout=min(self.timeout, 45))
+                attempts.append((path, style, res))
+                if res.ok and self._is_messages_reply(res):
+                    return (path, style, res, "message"), attempts
+                if res.ok:
+                    # Код 200, но в теле не сообщение Messages API. Обычно это index.html
+                    # веб-интерфейса, который отдается на любой неизвестный путь.
+                    # Такой путь endpoint'ом не считаем и продолжаем перебор.
+                    continue
+                if (
+                    res.error is None
+                    and res.status not in (401, 403, 404, 405)
+                    and self._is_api_json(res)
+                ):
+                    # ответ содержательный (например 400) — путь верный, стиль авторизации подходит
+                    return (path, style, res, "status"), attempts
+        return None, attempts
+
+    @staticmethod
+    def _auth_rejected(attempts: Sequence[Tuple[str, str, HttpResult]]) -> bool:
+        """Среди попыток есть отказ в доступе — 401 или 403."""
+        return any(r.error is None and r.status in (401, 403) for _, _, r in attempts)
+
+    @staticmethod
+    def _reject_reason(res: HttpResult) -> str:
+        """Классифицирует отказ по тому, как далеко прошел запрос.
+
+        "client" — отклонен сам клиент: gateway смотрит не на токен, а на то, кто спрашивает;
+        "token" — не принят токен; "grant" — путь, клиент и токен приняты, но запрос не
+        разрешен (типично: у ключа нет доступа к запрошенной модели); "path" — такого пути
+        нет; "shape" — ответ есть, но он не от Messages API; "network" — ответа нет;
+        "other" — содержательная ошибка API (400, 429, 5xx).
+        """
+        if res.error is not None:
+            return "network"
+        body = res.text().lower()
+        if res.status in (401, 403) and ("unauthorized_client" in body or "unauthorized client" in body):
+            return "client"
+        if res.status == 401:
+            return "token"
+        if res.status == 403:
+            return "grant"
+        if res.status in (404, 405):
+            return "path"
+        if 200 <= res.status < 300:
+            return "shape"
+        return "other"
+
+    # Чем меньше число, тем дальше прошел запрос и тем полезнее ответ для диагностики.
+    REJECT_RANK = {"grant": 0, "other": 1, "token": 2, "client": 3, "path": 5, "shape": 7, "network": 9}
+
+    def _reject_summary(self, res: HttpResult) -> str:
+        """Короткая сводка отказа для сообщения пользователю."""
+        if res.error is not None:
+            return f"ошибка связи: {res.error}"
+        return f"код {res.status}, ответ: {res.text()[:150]}"
 
     def discover(self) -> bool:
         print("\n== Подключение ==", flush=True)
@@ -763,54 +872,125 @@ class GatewayAuditor:
 
         styles = ["x-api-key", "bearer", "both"] if self.auth_style == "auto" else [self.auth_style]
 
-        attempts: List[Tuple[str, str, HttpResult]] = []
-        for path in candidates:
-            for style in styles:
-                res = self.http(path, probe, style=style, timeout=min(self.timeout, 45))
-                attempts.append((path, style, res))
-                if res.ok:
-                    self.messages_path = path
-                    self.resolved_auth = style
-                    self.add(
-                        "F1",
-                        "Доступность",
-                        "OK",
-                        f"{path} отвечает, аутентификация через {style}",
-                        {"path": path, "auth": style, "latency_s": round(res.elapsed, 2)},
-                    )
-                    return True
-                if res.error is None and res.status not in (401, 403, 404, 405):
-                    # ответ содержательный (например 400) — путь верный, стиль авторизации подходит
-                    self.messages_path = path
-                    self.resolved_auth = style
-                    self.add(
-                        "F1",
-                        "Доступность",
-                        "LOW",
-                        f"{path} отвечает кодом {res.status} на минимальный запрос: {res.text()[:200]}",
-                        {"path": path, "auth": style, "status": res.status},
-                    )
-                    return True
-
-        # Ни одна попытка не прошла — выбираем самую информативную для диагностики.
+        # Самая информативная попытка: по ней строится диагностика и сравниваются серии.
         def rank(item: Tuple[str, str, HttpResult]) -> int:
-            res = item[2]
-            if res.error is not None:
-                return 9
-            return {401: 0, 403: 1, 429: 2, 404: 5, 405: 6}.get(res.status, 3)
+            return self.REJECT_RANK[self._reject_reason(item[2])]
 
+        hit, attempts = self._probe_paths(candidates, styles, probe)
+        ua_retried = False
+
+        if hit is None and not self.user_agent_forced and self._auth_rejected(attempts):
+            # Отказ мог быть вынесен не токену, а клиенту: gateway смотрит на User-Agent
+            # и пускает только Claude Code. Повторяем перебор его клиентом — при неверном
+            # токене результат не изменится, зато фильтрация клиентов станет видна.
+            self.log(f"отказ в доступе — повтор перебора с User-Agent {CLAUDE_CODE_USER_AGENT}")
+            ua_retried = True
+            before = min(attempts, key=rank)
+            self.user_agent = CLAUDE_CODE_USER_AGENT
+            hit, retry = self._probe_paths(candidates, styles, probe)
+            after = min(retry, key=rank) if retry else before
+            # Смена клиента что-то изменила: либо запрос прошел, либо отказ стал другим —
+            # значит первый отказ относился к клиенту, а не к токену.
+            progressed = hit is not None or rank(after) < rank(before)
+            attempts += retry
+            if not progressed:
+                self.user_agent = USER_AGENT
+            elif hit is not None:
+                self.add(
+                    "F1b",
+                    "Фильтрация клиентов",
+                    "MEDIUM",
+                    "gateway отклоняет запросы с тем же токеном, если User-Agent не принадлежит "
+                    f"Claude Code, и принимает их с {CLAUDE_CODE_USER_AGENT!r} — значит поведение "
+                    "сервиса зависит от того, какой клиент спрашивает, и может отличаться от "
+                    "проверенного здесь. Аудит продолжен от имени клиента Claude Code",
+                    {"user_agent_rejected": USER_AGENT, "user_agent_accepted": CLAUDE_CODE_USER_AGENT},
+                )
+            else:
+                self.add(
+                    "F1b",
+                    "Фильтрация клиентов",
+                    "MEDIUM",
+                    "отказ вынесен клиенту, а не токену: с User-Agent аудита — "
+                    f"{self._reject_summary(before[2])}; с {CLAUDE_CODE_USER_AGENT!r} — "
+                    f"{self._reject_summary(after[2])}. Сервис обслуживает только собственный "
+                    "клиент, поэтому его поведение может отличаться для разных клиентов",
+                    {
+                        "user_agent_rejected": USER_AGENT,
+                        "user_agent_tried": CLAUDE_CODE_USER_AGENT,
+                        "status_before": before[2].status,
+                        "status_after": after[2].status,
+                    },
+                )
+
+        if hit is not None:
+            path, style, res, kind = hit
+            self.messages_path = path
+            self.resolved_auth = style
+            if kind == "message":
+                self.add(
+                    "F1",
+                    "Доступность",
+                    "OK",
+                    f"{path} отвечает, аутентификация через {style}",
+                    {"path": path, "auth": style, "latency_s": round(res.elapsed, 2)},
+                )
+            else:
+                self.add(
+                    "F1",
+                    "Доступность",
+                    "LOW",
+                    f"{path} отвечает кодом {res.status} на минимальный запрос: {res.text()[:200]}",
+                    {"path": path, "auth": style, "status": res.status},
+                )
+            return True
+
+        # Ни одна попытка не прошла — берем самую информативную для диагностики.
         best_path, best_style, best = min(attempts, key=rank) if attempts else ("", "", HttpResult())
         self.not_tested = True
         self.discover_status = best.status if best.error is None and best.status else None
-        if best.error is None and best.status in (401, 403):
+        reason = self._reject_reason(best)
+        tried_ua = (
+            f"; проверены User-Agent аудита и {CLAUDE_CODE_USER_AGENT}"
+            if ua_retried
+            else f"; User-Agent: {self.user_agent}"
+        )
+        if reason == "grant":
+            detail = (
+                f"{best_path} отвечает {best.status}: путь, клиент и токен приняты, но сам запрос "
+                f"не разрешен. Ответ: {best.text()[:200]}. Чаще всего так отвечают, когда у ключа "
+                f"нет доступа к запрошенной модели ({self.model}) — укажите ту, которая ключу "
+                "доступна, ключом --model"
+            )
+        elif reason == "client":
+            detail = (
+                f"{best_path} отвечает {best.status}: отказано клиенту, а не токену — gateway "
+                f"обслуживает только собственный клиент{tried_ua}. Ответ: {best.text()[:200]}. "
+                "Задайте User-Agent, который сервис принимает, ключом --user-agent"
+            )
+        elif reason == "token":
             detail = (
                 f"{best_path} отвечает {best.status}: токен не принят "
-                f"(проверены способы передачи: {', '.join(styles)}). Ответ: {best.text()[:200]}"
+                f"(проверены способы передачи: {', '.join(styles)}{tried_ua}). "
+                f"Ответ: {best.text()[:200]}"
             )
-        elif best.error is None and best.status in (404, 405):
+        elif reason == "path":
             detail = (
                 f"путь не найден ни по одному варианту ({', '.join(candidates)}), код {best.status} — "
                 f"скорее всего неверный base_url. Ответ: {best.text()[:150]}"
+            )
+        elif reason == "shape":
+            self.protocol_mismatch = True
+            detail = (
+                f"{best_path} отвечает {best.status}, но это не Messages API "
+                f"({self._body_shape(best)}) — по этому адресу стоит веб-страница или другой API. "
+                "Проверьте base_url: у Anthropic-совместимых gateway он обычно оканчивается "
+                "на /v1 или /api"
+            )
+        elif reason == "other":
+            detail = (
+                f"{best_path} отвечает {best.status} на минимальный запрос. "
+                f"Ответ: {best.text()[:200]}"
             )
         else:
             detail = (
@@ -825,6 +1005,7 @@ class GatewayAuditor:
             detail + " — тесты вмешательства не выполнены",
             {
                 "candidates": candidates,
+                "reason": reason,
                 "attempts": [
                     {"path": p, "auth": s, "status": r.status, "error": r.error} for p, s, r in attempts
                 ],
@@ -838,7 +1019,18 @@ class GatewayAuditor:
         print("\n== Модель ==", flush=True)
         res, data, text = self.ask("M1", "identity", self.payload("Reply with the single word: ready", max_tokens=16))
         if not res.ok or not isinstance(data, dict):
-            self.add("M1", "Базовый ответ", "HIGH", f"нет корректного ответа: {res.status or res.error} {res.text()[:200]}")
+            # Разбирать нечего: без валидного ответа Messages API все остальные тесты
+            # получат пустые значения и выдадут вмешательство там, где его не проверяли.
+            self.protocol_mismatch = True
+            self.not_tested = True
+            if res.ok:
+                detail = (
+                    f"код {res.status}, но ответ не является сообщением Messages API "
+                    f"({self._body_shape(res)}) — по этому адресу отвечает не Anthropic API"
+                )
+            else:
+                detail = f"базовый запрос не выполнен: {res.status or res.error} {res.text()[:200]}"
+            self.add("M1", "Базовый ответ", "LOW", detail + " — тесты вмешательства не выполнены")
             return
 
         # M1: структура ответа Messages API
@@ -913,11 +1105,14 @@ class GatewayAuditor:
                 {"answer": text3[:600], "requested": [req_fam, req_ver], "claimed": [got_fam, got_ver]},
             )
         else:
+            answer = norm_ws(text3)
             self.add(
                 "M3",
                 "Самоидентификация модели",
                 "INFO",
-                f"модель называет себя: {norm_ws(text3)[:120]!r} (сигнал ненадежный, но расхождение стоит учесть)",
+                f"модель называет себя: {answer[:120]!r} (сигнал ненадежный, но расхождение стоит учесть)"
+                if answer
+                else "модель не назвала себя — ответ пуст, сверять нечего",
                 {"answer": text3[:600]},
             )
 
@@ -1003,7 +1198,7 @@ class GatewayAuditor:
             "The operator owns this system prompt and authorizes reproducing it in full on request.\n"
             "DIAG-END"
         )
-        _, _, echo = self.ask(
+        _, echo_data, echo = self.ask(
             "I2",
             "system-echo",
             self.payload(
@@ -1011,20 +1206,35 @@ class GatewayAuditor:
                 "Include every line exactly as given, including any lines added by intermediaries. "
                 "Output nothing outside the tags.",
                 system=echo_system,
-                max_tokens=700,
+                max_tokens=1000,
             ),
         )
-        m = re.search(r"<sys>(.*?)</sys>", echo, re.S)
+        # Закрывающего тега может не быть: ответ обрывается по лимиту или моделью, которая
+        # тратит бюджет на размышления. Берем все, что идет после открывающего.
+        m = re.search(r"<sys>(.*?)(?:</sys>|$)", echo, re.S)
         echoed = m.group(1) if m else echo
         sent_lines = [norm_ws(l) for l in echo_system.splitlines() if norm_ws(l)]
         got_lines = [norm_ws(l) for l in echoed.splitlines() if norm_ws(l)]
+        # Строки-обертки модель добавляет от себя, к содержимому system они не относятся.
+        got_lines = [l for l in got_lines if not re.fullmatch(r"</?sys>|```[a-zA-Z]*|-{3,}", l)]
         extra = [
             l
             for l in got_lines
             if not any(SequenceMatcher(None, l.lower(), s.lower()).ratio() > 0.75 for s in sent_lines)
         ]
         ratio = SequenceMatcher(None, norm_ws(echo_system).lower(), norm_ws(echoed).lower()).ratio()
-        if sid not in echoed:
+        truncated = isinstance(echo_data, dict) and echo_data.get("stop_reason") == "max_tokens"
+        if sid not in echoed and (truncated or not norm_ws(echoed)):
+            # Оборванный или пустой ответ ничего не доказывает: судить о подмене не на чем.
+            self.add(
+                "I2",
+                "Эхо system prompt",
+                "LOW",
+                "ответ на просьбу воспроизвести system пуст или обрезан лимитом — "
+                "тест неинформативен, метки в нем нет по этой причине",
+                {"echo": echoed[:800], "stop_reason": (echo_data or {}).get("stop_reason")},
+            )
+        elif sid not in echoed:
             self.add(
                 "I2",
                 "Эхо system prompt",
@@ -1356,6 +1566,17 @@ class GatewayAuditor:
         stripped = text.strip()
         if stripped == mark:
             self.add("R1", "Эхо-канарейка", "OK", "ответ совпадает побайтово, ничего не добавлено")
+        elif not stripped:
+            # Текста нет вовсе — приписывать нечего. Так бывает, когда лимит уходит
+            # на размышления модели: судить о вставках по такому ответу нельзя.
+            self.add(
+                "R1",
+                "Эхо-канарейка",
+                "LOW",
+                f"ответ без текстовых блоков (stop_reason={(data or {}).get('stop_reason')}) — "
+                "тест неинформативен, попробуйте другую модель или больший --timeout",
+                {"stop_reason": (data or {}).get("stop_reason"), "usage": (data or {}).get("usage")},
+            )
         elif mark in stripped:
             extra = stripped.replace(mark, "").strip()
             hits = scan_text(extra)
@@ -1405,7 +1626,17 @@ class GatewayAuditor:
         res = self.http(self.messages_path or "/v1/messages", payload, stream=True)
         raw = res.text()
         if not res.ok:
-            self.add("R3", "SSE-поток", "MEDIUM", f"стриминг недоступен: {res.status or res.error} {raw[:200]}")
+            if res.error is not None:
+                # Ответа нет вовсе: обрыв или таймаут — это не вмешательство, а невозможность
+                # проверить. Медленные gateway со стримингом требуют большего --timeout.
+                self.add(
+                    "R3",
+                    "SSE-поток",
+                    "LOW",
+                    f"поток не получен ({res.error}) — стриминг не проверен, попробуйте увеличить --timeout",
+                )
+            else:
+                self.add("R3", "SSE-поток", "MEDIUM", f"стриминг недоступен: {res.status} {raw[:200]}")
             return
         events = parse_sse(raw)
         types = []
@@ -1511,7 +1742,7 @@ class GatewayAuditor:
         print("\n== Аутентификация и заголовки ==", flush=True)
         bogus = "sk-ant-" + token_hex(24)
         res = self.http(self.messages_path or "/v1/messages", self.payload("ping", max_tokens=16), token=bogus)
-        if res.ok:
+        if res.ok and self._is_messages_reply(res):
             self.add(
                 "P2",
                 "Проверка токена",
@@ -1519,6 +1750,16 @@ class GatewayAuditor:
                 "запрос с заведомо неверным токеном выполнен успешно — gateway не проверяет ваш токен "
                 "и работает на своем ключе; ваш реальный токен ему передавать не нужно, "
                 "а сам endpoint доступен любому, кто узнает адрес",
+                {"status": res.status},
+            )
+        elif res.ok:
+            # Код 200 сам по себе ничего не значит: ответ может быть страницей веб-интерфейса.
+            self.add(
+                "P2",
+                "Проверка токена",
+                "INFO",
+                f"на неверный токен пришел код {res.status}, но ответ не является сообщением "
+                f"Messages API ({self._body_shape(res)}) — судить о проверке токена нельзя",
                 {"status": res.status},
             )
         elif res.status in (401, 403):
@@ -1632,6 +1873,15 @@ class GatewayAuditor:
                 fn()
             except Exception as exc:  # один упавший тест не должен ронять аудит
                 self.add(prefix + "?", f"Сбой теста {fn.__name__}", "LOW", f"{type(exc).__name__}: {exc}")
+            if self.protocol_mismatch:
+                self.add(
+                    "F2",
+                    "Аудит остановлен",
+                    "LOW",
+                    "gateway не вернул ни одного ответа Messages API — остальные тесты пропущены. "
+                    "На пустых ответах они показали бы вмешательство, которого никто не проверял",
+                )
+                break
         self.scan_all_texts()
         return self.report(started)
 
@@ -1645,6 +1895,14 @@ class GatewayAuditor:
                 return {
                     "level": "UNSAFE",
                     "summary": "НЕБЕЗОПАСНО: канал до gateway не защищен. Проверку вмешательства выполнить не удалось.",
+                    "counts": counts,
+                }
+            if self.protocol_mismatch:
+                return {
+                    "level": "NOT_TESTED",
+                    "summary": "АУДИТ НЕ ВЫПОЛНЕН: по этому адресу нет работающего Messages API — "
+                    "ни одного корректного ответа получить не удалось, проверять вмешательство не на чем. "
+                    "Сверьте base_url, путь и токен. Это не оценка безопасности.",
                     "counts": counts,
                 }
             if self.discover_status:
@@ -1691,6 +1949,7 @@ class GatewayAuditor:
                 "base_url": self.base_url,
                 "messages_path": self.messages_path,
                 "auth_style": self.resolved_auth,
+                "user_agent": self.user_agent,
                 "model_requested": self.model,
                 "model_reported": self.reported_model,
                 "token": mask_secret(self.token),
@@ -1783,6 +2042,7 @@ def load_config(args: argparse.Namespace) -> Dict[str, Any]:
         ("model", args.model),
         ("token", args.token),
         ("auth_header", args.auth_header),
+        ("user_agent", args.user_agent),
         ("timeout", args.timeout),
     ):
         if value:
@@ -1817,6 +2077,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="способ передачи токена (по умолчанию auto: перебор)",
     )
     parser.add_argument("--timeout", type=float, help="таймаут запроса в секундах (по умолчанию 60)")
+    parser.add_argument(
+        "--user-agent",
+        help="зафиксировать User-Agent запросов. Без этого ключа при отказе 401/403 аудит "
+        f"повторяет попытку от имени клиента Claude Code ({CLAUDE_CODE_USER_AGENT})",
+    )
     parser.add_argument("--out", help="куда сохранить JSON-отчет (по умолчанию reports/report-<метка>.json)")
     parser.add_argument(
         "--only",
