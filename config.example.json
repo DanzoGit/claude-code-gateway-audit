@@ -1,0 +1,7 @@
+{
+  "base_url": "https://gateway.example.com/api",
+  "model": "claude-sonnet-4-5",
+  "token": "ВСТАВЬТЕ_ТОКЕН_GATEWAY",
+  "auth_header": "auto",
+  "timeout": 60
+}
