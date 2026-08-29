@@ -17,14 +17,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import http.client
 import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import unicodedata
@@ -35,12 +38,28 @@ from difflib import SequenceMatcher
 from secrets import token_hex
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+try:
+    # httpx с пакетом h2 нужен для запросов по HTTP/2: защита от ботов перед gateway
+    # (например Cloudflare) часто выдает клиентам HTTP/1.1 проверку вместо ответа
+    # сервиса, а Claude Code ходит по HTTP/2 и проверку не видит. Без библиотеки
+    # аудит работает по HTTP/1.1 через http.client, как раньше.
+    import httpx  # type: ignore
+except Exception:  # pragma: no cover - зависимость необязательна
+    httpx = None  # type: ignore
+
 ANTHROPIC_VERSION = "2023-06-01"
 USER_AGENT = "claude-code-gateway-audit/1.0"
 # Часть gateway обслуживает только клиентов, которые представляются Claude Code, а
 # остальным отвечает 401. Проверить такой сервис можно лишь его собственным клиентом:
 # иначе аудит увидит не то поведение, с которым столкнется Claude Code.
 CLAUDE_CODE_USER_AGENT = "claude-cli/2.0.30 (external, cli)"
+
+# Клиент HTTP/2 на node рядом со скриптом. Claude Code обращается к gateway именно
+# этим стеком, поэтому защита от ботов перед сервисом (например Cloudflare) пропускает
+# запрос, тогда как HTTP/1.1 и python-клиенты получают проверку вместо ответа.
+NODE_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "http2_client.mjs")
+# Порядок выбора транспорта, когда он не задан явно.
+TRANSPORT_ORDER = ("node", "httpx", "http1")
 
 # Порядок серьезности — от худшего к лучшему.
 SEV_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3, "INFO": 4, "OK": 5}
@@ -255,6 +274,8 @@ class HttpResult:
     body: bytes = b""
     elapsed: float = 0.0
     error: Optional[str] = None
+    # Версия протокола, по которой получен ответ: "HTTP/2", "HTTP/1.1" или "" при сбое.
+    http_version: str = ""
 
     @property
     def ok(self) -> bool:
@@ -286,6 +307,39 @@ def mask_secret(value: str) -> str:
     if len(value) <= 12:
         return "***"
     return f"{value[:6]}...{value[-4:]} (len={len(value)})"
+
+
+# Признаки того, что ответ пришел не от gateway, а от защиты от ботов перед ним.
+BOT_CHALLENGE_MARKERS = (
+    "just a moment...",
+    "attention required! | cloudflare",
+    "checking your browser before accessing",
+    "cf-browser-verification",
+    "__cf_chl",
+    "/cdn-cgi/challenge-platform",
+    "ddos-guard",
+    "captcha-delivery.com",
+)
+
+
+def bot_challenge(res: HttpResult) -> Optional[str]:
+    """Опознает ответ защиты от ботов: возвращает признак или None.
+
+    Такой ответ означает, что запрос до самого gateway не дошел, поэтому трактовать
+    его как отказ токену, пути или клиенту нельзя.
+    """
+    if res.error is not None:
+        return None
+    mitigated = (res.header("cf-mitigated") or "").strip().lower()
+    if mitigated:
+        return f"cf-mitigated: {mitigated}"
+    if res.status not in (403, 429, 503):
+        return None
+    body = res.text()[:4000].lower()
+    for marker in BOT_CHALLENGE_MARKERS:
+        if marker in body:
+            return marker
+    return None
 
 
 def canary(prefix: str) -> str:
@@ -375,8 +429,19 @@ class GatewayAuditor:
         # gateway пробуется User-Agent Claude Code — см. discover().
         self.user_agent = str(cfg.get("user_agent") or USER_AGENT)
         self.user_agent_forced = bool(cfg.get("user_agent"))
+        # Транспорт запросов: node (HTTP/2 клиентом Claude Code), httpx (HTTP/2), http1.
+        self.transport_kind = str(cfg.get("transport") or "auto").lower()
         self.verbose = verbose
         self.save_raw = save_raw
+
+        # Клиент httpx с HTTP/2. Создается при первом запросе, когда уже известен
+        # результат проверки TLS; None означает, что запросы идут по HTTP/1.1.
+        self._client: Optional[Any] = None
+        self._client_ready = False
+        self._transport: Optional[str] = None
+        self.node_path: Optional[str] = None
+        self.http_version: Optional[str] = None
+        self.http2_error: Optional[str] = None
 
         self.tls_verified: Optional[bool] = None
         self.tls_error: Optional[str] = None
@@ -388,6 +453,8 @@ class GatewayAuditor:
         # Аудит не выполнен: gateway не отвечает или не принял запрос.
         self.not_tested = False
         self.discover_status: Optional[int] = None
+        # Причина, по которой подключение не удалось (см. _reject_reason).
+        self.discover_reason: Optional[str] = None
         # По адресу отвечает не Messages API: разбирать ответы нечем, тесты вмешательства
         # дали бы ложные срабатывания на пустых значениях.
         self.protocol_mismatch = False
@@ -439,6 +506,83 @@ class GatewayAuditor:
             )
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
 
+    def _http2_client(self) -> Optional[Any]:
+        """Клиент httpx с HTTP/2 или None, если запросы пойдут по HTTP/1.1.
+
+        Создается один раз и лениво: к этому моменту проверка TLS уже выполнена,
+        поэтому клиент наследует то же решение о доверии сертификату, что и _context().
+        """
+        if self._client_ready:
+            return self._client
+        self._client_ready = True
+        if httpx is None:
+            self.http2_error = "не установлен httpx"
+            return None
+        try:
+            self._client = httpx.Client(
+                http2=True,
+                verify=False if self.tls_verified is False else True,
+                trust_env=False,  # прокси из окружения не должен подменять адресата аудита
+                follow_redirects=False,
+                timeout=self.timeout,
+            )
+        except Exception as exc:
+            # Чаще всего это ImportError: httpx есть, а пакета h2 нет.
+            self.http2_error = f"{type(exc).__name__}: {exc}"
+            self._client = None
+        return self._client
+
+    def _node_ready(self) -> bool:
+        """Есть ли node и файл клиента HTTP/2 рядом со скриптом."""
+        if self.node_path is None:
+            self.node_path = shutil.which("node") or ""
+        if not self.node_path:
+            return False
+        return os.path.isfile(NODE_HELPER)
+
+    def _resolve_transport(self) -> str:
+        """Выбирает транспорт один раз на весь аудит и сообщает о выборе."""
+        if self._transport is not None:
+            return self._transport
+        requested = self.transport_kind
+        if requested not in ("auto", "node", "httpx", "http1"):
+            requested = "auto"
+        if requested == "auto" and self.scheme != "https":
+            # Без TLS согласовать HTTP/2 нечем: по http:// клиенты h2 требуют, чтобы
+            # сервер понимал h2c, а обычный Anthropic-совместимый gateway этого не умеет.
+            requested = "http1"
+        order = TRANSPORT_ORDER if requested == "auto" else (requested,)
+        chosen = "http1"
+        for kind in order:
+            if kind == "node" and not self._node_ready():
+                if requested == "node":
+                    print(
+                        "  ! node или http2_client.mjs недоступны — запросы пойдут по HTTP/1.1",
+                        flush=True,
+                    )
+                continue
+            if kind == "httpx" and self._http2_client() is None:
+                if requested == "httpx":
+                    print(
+                        f"  ! HTTP/2 через httpx недоступен ({self.http2_error}) — "
+                        "запросы пойдут по HTTP/1.1",
+                        flush=True,
+                    )
+                continue
+            chosen = kind
+            break
+        self._transport = chosen
+        self.log(f"транспорт: {chosen}")
+        return chosen
+
+    def close(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            except Exception:
+                pass
+            self._client = None
+
     def _auth_headers(self, style: str, token: str) -> Dict[str, str]:
         h = {
             "content-type": "application/json",
@@ -451,6 +595,113 @@ class GatewayAuditor:
         if style in ("bearer", "both"):
             h["authorization"] = f"Bearer {token}"
         return h
+
+    def _request_node(
+        self,
+        url: str,
+        method: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: Optional[float],
+    ) -> HttpResult:
+        """Запрос клиентом HTTP/2 на node — тем же стеком, что использует Claude Code."""
+        limit = timeout or self.timeout
+        request = {
+            "url": url,
+            "method": method,
+            "headers": headers,
+            "body_b64": base64.b64encode(body).decode("ascii") if body else "",
+            "timeout_ms": int(limit * 1000),
+            "insecure": self.tls_verified is False,
+        }
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                [self.node_path or "node", NODE_HELPER],
+                input=json.dumps(request).encode("utf-8"),
+                capture_output=True,
+                timeout=limit + 15,
+            )
+            lines = [l for l in proc.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+            if not lines:
+                stderr = proc.stderr.decode("utf-8", "replace").strip()[:300]
+                return HttpResult(
+                    url=url,
+                    elapsed=time.monotonic() - t0,
+                    error=f"клиент node не ответил (код {proc.returncode}): {stderr or 'без вывода'}",
+                )
+            answer = json.loads(lines[-1])
+            if answer.get("error"):
+                return HttpResult(url=url, elapsed=time.monotonic() - t0, error=str(answer["error"]))
+            return HttpResult(
+                url=url,
+                status=int(answer.get("status") or 0),
+                reason=str(answer.get("reason") or ""),
+                headers=[(str(k), str(v)) for k, v in answer.get("headers") or []],
+                body=base64.b64decode(answer.get("body_b64") or ""),
+                elapsed=time.monotonic() - t0,
+                http_version=str(answer.get("http_version") or "HTTP/2"),
+            )
+        except Exception as exc:  # сетевые сбои не должны валить весь аудит
+            return HttpResult(url=url, elapsed=time.monotonic() - t0, error=f"{type(exc).__name__}: {exc}")
+
+    def _request_httpx(
+        self,
+        client: Any,
+        url: str,
+        method: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: Optional[float],
+    ) -> HttpResult:
+        t0 = time.monotonic()
+        try:
+            resp = client.request(
+                method, url, content=body, headers=headers, timeout=timeout or self.timeout
+            )
+            return HttpResult(
+                url=url,
+                status=resp.status_code,
+                reason=resp.reason_phrase or "",
+                headers=list(resp.headers.items()),
+                body=resp.content,
+                elapsed=time.monotonic() - t0,
+                http_version=resp.http_version or "",
+            )
+        except Exception as exc:  # сетевые сбои не должны валить весь аудит
+            return HttpResult(url=url, elapsed=time.monotonic() - t0, error=f"{type(exc).__name__}: {exc}")
+
+    def _request_http1(
+        self,
+        url: str,
+        path: str,
+        method: str,
+        body: Optional[bytes],
+        headers: Dict[str, str],
+        timeout: Optional[float],
+    ) -> HttpResult:
+        conn = self._connect(timeout or self.timeout)
+        t0 = time.monotonic()
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return HttpResult(
+                url=url,
+                status=resp.status,
+                reason=resp.reason,
+                headers=list(resp.getheaders()),
+                body=raw,
+                elapsed=time.monotonic() - t0,
+                http_version="HTTP/1.1",
+            )
+        except Exception as exc:  # сетевые сбои не должны валить весь аудит
+            return HttpResult(url=url, elapsed=time.monotonic() - t0, error=f"{type(exc).__name__}: {exc}")
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def http(
         self,
@@ -473,27 +724,19 @@ class GatewayAuditor:
         if extra_headers:
             headers.update(extra_headers)
         url = f"{self.scheme}://{self.host}:{self.port}{path}"
-        conn = self._connect(timeout or self.timeout)
-        t0 = time.monotonic()
-        try:
-            conn.request(method, path, body=body, headers=headers)
-            resp = conn.getresponse()
-            raw = resp.read()
-            result = HttpResult(
-                url=url,
-                status=resp.status,
-                reason=resp.reason,
-                headers=list(resp.getheaders()),
-                body=raw,
-                elapsed=time.monotonic() - t0,
-            )
-        except Exception as exc:  # сетевые сбои не должны валить весь аудит
-            result = HttpResult(url=url, elapsed=time.monotonic() - t0, error=f"{type(exc).__name__}: {exc}")
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        kind = self._resolve_transport()
+        if kind == "node":
+            result = self._request_node(url, method, body, headers, timeout)
+        elif kind == "httpx":
+            client = self._http2_client()
+            if client is not None:
+                result = self._request_httpx(client, url, method, body, headers, timeout)
+            else:
+                result = self._request_http1(url, path, method, body, headers, timeout)
+        else:
+            result = self._request_http1(url, path, method, body, headers, timeout)
+        if result.http_version and self.http_version is None:
+            self.http_version = result.http_version
         self.requests_made += 1
         self.request_log.append(
             {
@@ -502,6 +745,7 @@ class GatewayAuditor:
                 "elapsed_s": round(result.elapsed, 2),
                 "error": result.error,
                 "bytes": len(result.body),
+                "http_version": result.http_version or None,
             }
         )
         self.log(f"{method} {path} -> {result.status or result.error} ({result.elapsed:.1f}s)")
@@ -824,9 +1068,16 @@ class GatewayAuditor:
         return any(r.error is None and r.status in (401, 403) for _, _, r in attempts)
 
     @staticmethod
+    def _challenge_rejected(attempts: Sequence[Tuple[str, str, HttpResult]]) -> bool:
+        """Все отказы вынесла защита от ботов — менять User-Agent бессмысленно."""
+        answered = [r for _, _, r in attempts if r.error is None]
+        return bool(answered) and all(bot_challenge(r) for r in answered)
+
+    @staticmethod
     def _reject_reason(res: HttpResult) -> str:
         """Классифицирует отказ по тому, как далеко прошел запрос.
 
+        "bot" — ответила защита от ботов перед gateway, сам сервис запроса не видел;
         "client" — отклонен сам клиент: gateway смотрит не на токен, а на то, кто спрашивает;
         "token" — не принят токен; "grant" — путь, клиент и токен приняты, но запрос не
         разрешен (типично: у ключа нет доступа к запрошенной модели); "path" — такого пути
@@ -835,6 +1086,8 @@ class GatewayAuditor:
         """
         if res.error is not None:
             return "network"
+        if bot_challenge(res):
+            return "bot"
         body = res.text().lower()
         if res.status in (401, 403) and ("unauthorized_client" in body or "unauthorized client" in body):
             return "client"
@@ -849,7 +1102,16 @@ class GatewayAuditor:
         return "other"
 
     # Чем меньше число, тем дальше прошел запрос и тем полезнее ответ для диагностики.
-    REJECT_RANK = {"grant": 0, "other": 1, "token": 2, "client": 3, "path": 5, "shape": 7, "network": 9}
+    REJECT_RANK = {
+        "grant": 0,
+        "other": 1,
+        "token": 2,
+        "client": 3,
+        "bot": 4,
+        "path": 5,
+        "shape": 7,
+        "network": 9,
+    }
 
     def _reject_summary(self, res: HttpResult) -> str:
         """Короткая сводка отказа для сообщения пользователю."""
@@ -879,7 +1141,13 @@ class GatewayAuditor:
         hit, attempts = self._probe_paths(candidates, styles, probe)
         ua_retried = False
 
-        if hit is None and not self.user_agent_forced and self._auth_rejected(attempts):
+        if (
+            hit is None
+            and not self.user_agent_forced
+            and self._auth_rejected(attempts)
+            and not self._challenge_rejected(attempts)
+        ):
+
             # Отказ мог быть вынесен не токену, а клиенту: gateway смотрит на User-Agent
             # и пускает только Claude Code. Повторяем перебор его клиентом — при неверном
             # токене результат не изменится, зато фильтрация клиентов станет видна.
@@ -950,12 +1218,41 @@ class GatewayAuditor:
         self.not_tested = True
         self.discover_status = best.status if best.error is None and best.status else None
         reason = self._reject_reason(best)
+        self.discover_reason = reason
+
         tried_ua = (
             f"; проверены User-Agent аудита и {CLAUDE_CODE_USER_AGENT}"
             if ua_retried
             else f"; User-Agent: {self.user_agent}"
         )
-        if reason == "grant":
+        if reason == "bot":
+            marker = bot_challenge(best) or "проверка клиента"
+            if self._transport == "node":
+                hint = (
+                    "Аудит уже шел клиентом HTTP/2 на node, как Claude Code, поэтому дело не в "
+                    "протоколе: защита сработала на сам запрос или на адрес, с которого он идет. "
+                    "Повторите позже с той машины и того адреса, где работает Claude Code"
+                )
+            elif self._transport == "httpx":
+                hint = (
+                    "Запросы шли по HTTP/2 через httpx: протокол верный, но отпечаток клиента "
+                    "отличается от клиента Claude Code. Установите node — аудит сам возьмет "
+                    "http2_client.mjs рядом со скриптом и повторите проверку"
+                )
+            else:
+                hint = (
+                    "Запросы шли по HTTP/1.1"
+                    + (f" ({self.http2_error})" if self.http2_error else "")
+                    + ", а Claude Code обращается к gateway по HTTP/2, и такую проверку он не "
+                    "получает. Установите node — тогда аудит пойдет клиентом HTTP/2 из "
+                    "http2_client.mjs — и запустите снова"
+                )
+            detail = (
+                f"{best_path} отвечает {best.status}: ответила защита от ботов перед gateway "
+                f"({marker}), сам сервис запроса не видел. {hint}"
+            )
+        elif reason == "grant":
+
             detail = (
                 f"{best_path} отвечает {best.status}: путь, клиент и токен приняты, но сам запрос "
                 f"не разрешен. Ответ: {best.text()[:200]}. Чаще всего так отвечают, когда у ключа "
@@ -1852,6 +2149,12 @@ class GatewayAuditor:
 
     def run(self, only: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         started = datetime.now(timezone.utc)
+        try:
+            return self._run(started, only)
+        finally:
+            self.close()
+
+    def _run(self, started: datetime, only: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         self.probe_transport()
         if not self.discover():
             return self.report(started, aborted=True)
@@ -1905,7 +2208,16 @@ class GatewayAuditor:
                     "Сверьте base_url, путь и токен. Это не оценка безопасности.",
                     "counts": counts,
                 }
+            if self.discover_reason == "bot":
+                return {
+                    "level": "NOT_TESTED",
+                    "summary": "АУДИТ НЕ ВЫПОЛНЕН: запросы отклонила защита от ботов перед gateway — "
+                    "сам сервис их не видел. Это не оценка безопасности: см. находку F1 о том, "
+                    "как повторить проверку.",
+                    "counts": counts,
+                }
             if self.discover_status:
+
                 return {
                     "level": "NOT_TESTED",
                     "summary": f"АУДИТ НЕ ВЫПОЛНЕН: gateway отвечает кодом {self.discover_status}, "
@@ -1950,6 +2262,9 @@ class GatewayAuditor:
                 "messages_path": self.messages_path,
                 "auth_style": self.resolved_auth,
                 "user_agent": self.user_agent,
+                "transport": self._transport,
+                "http_version": self.http_version,
+                "http2_error": self.http2_error,
                 "model_requested": self.model,
                 "model_reported": self.reported_model,
                 "token": mask_secret(self.token),
@@ -2044,6 +2359,7 @@ def load_config(args: argparse.Namespace) -> Dict[str, Any]:
         ("auth_header", args.auth_header),
         ("user_agent", args.user_agent),
         ("timeout", args.timeout),
+        ("transport", args.transport),
     ):
         if value:
             cfg[key] = value
@@ -2082,7 +2398,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="зафиксировать User-Agent запросов. Без этого ключа при отказе 401/403 аудит "
         f"повторяет попытку от имени клиента Claude Code ({CLAUDE_CODE_USER_AGENT})",
     )
+    parser.add_argument(
+        "--transport",
+        choices=["auto", "node", "httpx", "http1"],
+        help="чем отправлять запросы: node — клиентом HTTP/2 на node, как Claude Code (по "
+        "умолчанию, если node доступен), httpx — HTTP/2 через httpx с пакетом h2, "
+        "http1 — HTTP/1.1 средствами стандартной библиотеки",
+    )
     parser.add_argument("--out", help="куда сохранить JSON-отчет (по умолчанию reports/report-<метка>.json)")
+
     parser.add_argument(
         "--only",
         help="запустить только группы тестов: M (модель), I (целостность), R (ответы), P (приватность). "
@@ -2128,6 +2452,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         + ", ".join(f"{SEV_LABEL[s].strip()}={counts.get(s, 0)}" for s in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO", "OK"))
     )
     print(f"  обращений к gateway: {report['meta']['requests_made']}")
+    print(f"  протокол: {report['meta']['http_version'] or 'нет ответа'}")
+    print(f"  транспорт: {report['meta']['transport'] or 'не выбран'}")
     print(f"  вердикт: {v['level']} — {v['summary']}")
     print(f"  отчет: {out_path}")
     print("=" * 78)
